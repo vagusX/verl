@@ -285,6 +285,9 @@ trainer:
     # Trainer mode: "sync", "colocate_async", "separate_async"
     trainer_mode: sync
 
+    # Optional run-specific directory or URI for async dataloader and TransferQueue snapshots.
+    rollout_checkpoint_dir: null
+
     # Synchronous PPO trainer
     sync: {}
 

@@ -227,6 +227,38 @@ At comparable average concurrency (`watermark_batches` is roughly the old `num_w
 
 Trajectory tensors remain in TransferQueue and do not cross the actor boundary. Validation keeps its dataloader in the trainer but sends each validation batch through the actor's `sample` method, so the actor remains the sole owner of `AgentLoopManagerTQ`.
 
+### Persisting async rollout state outside the model directory
+
+With `colocate_async` or `separate_async`, set `trainer.v1.rollout_checkpoint_dir` to a
+trusted, run-specific prefix. For example, append **one** of these overrides to a
+V1 training command that already saves checkpoints:
+
+```bash
+trainer.v1.rollout_checkpoint_dir=/mnt/3fs/my-run/rollouts
+trainer.v1.rollout_checkpoint_dir=oss://my-bucket/my-run/rollouts
+```
+
+The default (`null`) keeps the existing local-only behavior. Install `fsspec` and the
+appropriate backend (e.g. `ossfs` with its endpoint and credentials configured on the
+dataloader actor). The dataloader must support checkpointing, and TransferQueue must
+save storage as well as metadata. Multi-node jobs still need a shared filesystem at
+the model checkpoint path for native TransferQueue saves and temporary restore files.
+
+Each checkpoint copies only `data.pt` and `transfer_queue/` into a unique generation.
+The actor publishes `global_step_<N>/rollout/manifest.json` last, before its save RPC
+returns. Hashing and uploading run synchronously, so allow time for an extra read of
+each shard and space for a full snapshot during restore. Use a filesystem with
+atomic rename or an object store with atomic single-object
+writes. Keep a single writer per prefix. Retention is external: remove unused generations
+only when no reader needs them.
+
+Resume the matching **model** checkpoint normally with the same prefix. The actor reads
+that step's manifest, stages and checks both parts, then runs normal session recovery.
+A missing or corrupt snapshot fails the restore even if local files exist. Leave the
+option unset when loading a legacy local checkpoint. Use only trusted storage: the
+native files contain pickled state and checksums detect corruption, not authenticity.
+This does not back up weights or optimizer state, or capture work after the last save.
+
 ### Separate Async training Granularity and Decoupled PPO
 
 `separate_async` uses a mini-batch training granularity, trying to overlap rollout and training in the same step. When a mini-batch is samplable, it is trained at once. This advances the timing of `update_weights` and reduces staleness.

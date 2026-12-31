@@ -1074,6 +1074,7 @@ trainer:
   v1:
     mini_batch_mode: fixed_trajectory
     trainer_mode: sync
+    rollout_checkpoint_dir: null
     sync: {}
     colocate_async:
       watermark_batches: 2

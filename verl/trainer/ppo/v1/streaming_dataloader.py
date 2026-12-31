@@ -49,6 +49,7 @@ from transfer_queue import KVBatchMeta
 from verl.trainer.ppo.utils import create_rl_dataset, create_rl_sampler
 from verl.trainer.ppo.v1 import tq_schema
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ
+from verl.trainer.ppo.v1.rollout_checkpoint import rollout_checkpoint_folder, save_rollout_checkpoint
 from verl.trainer.utils.skip import SkipManager
 from verl.utils.dataset.dataloader import (
     DataLoaderExhausted,
@@ -113,6 +114,7 @@ class StreamingDataloader:
 
     # Whether train prompt fields are stored under their prompt keys (enabled by async for checkpoint recovery).
     _persist_prompt_fields = False
+    rollout_checkpoint_dir: str | None = None
     _dispatch_order: dict[str, dict[str, int]] | None = None
     _dispatch_step: int | None = None
     input_exhausted: bool = False
@@ -132,6 +134,9 @@ class StreamingDataloader:
         SkipManager.init(config)
         self.config = config
         self.trainer_mode = config.trainer.v1.trainer_mode
+        self.rollout_checkpoint_dir = config.trainer.v1.get("rollout_checkpoint_dir")
+        if self.rollout_checkpoint_dir is not None and self.trainer_mode == "sync":
+            raise ValueError("rollout_checkpoint_dir requires an async V1 trainer")
         self.global_steps = 0
         # Only sync sampling drains its outstanding prompts before advancing the step.
         if self.trainer_mode == "sync" and config.actor_rollout_ref.rollout.get("full_determinism", False):
@@ -910,26 +915,33 @@ class StreamingDataloaderAsync(StreamingDataloader):
 
     def save_checkpoint(self, local_global_step_folder: str, global_steps: int) -> None:
         if not self._save_dataloader_state(local_global_step_folder):
+            if self.rollout_checkpoint_dir is not None:
+                raise ValueError("rollout_checkpoint_dir requires a checkpointable dataloader")
             return
         tq.save_checkpoint(
             os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue"),
             metadata={"global_steps": global_steps},
         )
+        if self.rollout_checkpoint_dir is not None:
+            save_rollout_checkpoint(self.rollout_checkpoint_dir, global_steps, local_global_step_folder)
 
     def load_checkpoint(self, local_global_step_folder: str | None, global_steps: int) -> dict:
         self._train_state_ready = False
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
         if local_global_step_folder is not None:
-            self._load_dataloader_state(local_global_step_folder, require_file=True)
-            tq_path = os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue")
-            if os.path.exists(tq_path):
-                tq.load_checkpoint(tq_path)
-            else:
-                logger.warning(
-                    f"Skipping TransferQueue restore because {tq_path} does not exist; "
-                    "in-flight rollout state will not be recovered"
-                )
+            # PPOTrainer.fit passes the next dispatch step, one past the saved model and queue.
+            saved_step = global_steps - 1
+            with rollout_checkpoint_folder(self.rollout_checkpoint_dir, saved_step, local_global_step_folder) as folder:
+                self._load_dataloader_state(folder, require_file=True)
+                tq_path = os.path.join(os.path.abspath(folder), "transfer_queue")
+                if self.rollout_checkpoint_dir is not None or os.path.exists(tq_path):
+                    tq.load_checkpoint(tq_path)
+                else:
+                    logger.warning(
+                        f"Skipping TransferQueue restore because {tq_path} does not exist; "
+                        "in-flight rollout state will not be recovered"
+                    )
         self.train_dataloader_it = None
         self.input_exhausted = False
         if hasattr(self, "_dapo_classification_cache"):
