@@ -25,12 +25,17 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 
-def _location(directory: str, step: int):
+def resolve_rollout_checkpoint_dir(directory: str):
+    """Resolve the storage backend on the dataloader actor before training starts."""
     import fsspec
 
-    if not isinstance(directory, str) or not directory.strip() or "::" in directory:
+    if not isinstance(directory, str) or not directory or directory != directory.strip() or "::" in directory:
         raise ValueError("rollout_checkpoint_dir requires a nonempty path or single filesystem URI")
-    fs, root = fsspec.core.url_to_fs(directory)
+    return fsspec.core.url_to_fs(directory)
+
+
+def _location(directory: str, step: int):
+    fs, root = resolve_rollout_checkpoint_dir(directory)
     return fs, posixpath.join(root, f"global_step_{step}", "rollout")
 
 
@@ -51,9 +56,11 @@ def _check_queue(folder: Path, step: int) -> None:
     # TransferQueue can finish a metadata-only save when the backend does not support checkpointing.
     queue = folder / "transfer_queue"
     metadata = json.loads((queue / "metadata.json").read_bytes())
-    if metadata["user_metadata"]["global_steps"] != step:
+    user_metadata = metadata.get("user_metadata") if isinstance(metadata, dict) else None
+    saved_step = user_metadata.get("global_steps") if isinstance(user_metadata, dict) else None
+    if type(saved_step) is not int or saved_step != step:
         raise ValueError("TransferQueue checkpoint step mismatch")
-    if not metadata["storage_saved"] or not (queue / "controller_state.pkl").is_file():
+    if metadata.get("storage_saved") is not True or not (queue / "controller_state.pkl").is_file():
         raise ValueError("Rollout checkpoint requires TransferQueue controller and storage state")
 
 
@@ -64,8 +71,10 @@ def _queue_files(folder: Path) -> Iterator[Path]:
             raise ValueError(f"Expected a self-contained TransferQueue snapshot, got a symlink: {path}")
         if path.is_dir():
             yield from _queue_files(path)
-        else:
+        elif path.is_file():
             yield path
+        else:
+            raise ValueError(f"Expected a regular TransferQueue checkpoint file: {path}")
 
 
 def save_rollout_checkpoint(directory: str, step: int, local_folder: str) -> None:
@@ -74,10 +83,14 @@ def save_rollout_checkpoint(directory: str, step: int, local_folder: str) -> Non
 
     fs, root = _location(directory, step)
     folder = Path(local_folder)
+    cursor, queue = folder / "data.pt", folder / "transfer_queue"
+    if cursor.is_symlink() or not cursor.is_file() or queue.is_symlink() or not queue.is_dir():
+        raise ValueError("Expected a self-contained rollout checkpoint")
+    paths = [cursor, *_queue_files(queue)]
     _check_queue(folder, step)
     generation = uuid.uuid4().hex
     files = {}
-    for path in [folder / "data.pt", *_queue_files(folder / "transfer_queue")]:
+    for path in paths:
         name = path.relative_to(folder).as_posix()
         remote = posixpath.join(root, generation, name)
         fs.makedirs(posixpath.dirname(remote), exist_ok=True)
@@ -107,22 +120,29 @@ def rollout_checkpoint_folder(directory: str | None, step: int, local_folder: st
 
     fs, root = _location(directory, step)
     manifest = json.loads(fs.cat_file(posixpath.join(root, "manifest.json")))
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid rollout checkpoint manifest")
     expected_digest = manifest.pop("sha256", None)
     if _manifest_digest(manifest) != expected_digest:
         raise ValueError("Rollout checkpoint manifest checksum mismatch")
-    generation = uuid.UUID(hex=manifest["generation"]).hex
-    files = manifest["files"]
-    if manifest["step"] != step or "data.pt" not in files:
+    generation = uuid.UUID(hex=str(manifest.get("generation"))).hex
+    files = manifest.get("files")
+    saved_step = manifest.get("step")
+    if type(saved_step) is not int or saved_step != step or not isinstance(files, dict) or "data.pt" not in files:
         raise ValueError("Wrong step or missing cursor in rollout checkpoint")
+    for name in files:
+        path = PurePosixPath(name)
+        if name != "data.pt" and (
+            not name.startswith("transfer_queue/") or ".." in path.parts or path.as_posix() != name
+        ):
+            raise ValueError(f"Invalid rollout checkpoint path: {name}")
 
-    with tempfile.TemporaryDirectory(dir=os.path.abspath(local_folder)) as staging:
+    # A new dataloader node may not have the model workers' step directory.
+    parent = Path(local_folder).absolute()
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as staging:
         for name, expected in files.items():
-            path = PurePosixPath(name)
-            if name != "data.pt" and (
-                not name.startswith("transfer_queue/") or ".." in path.parts or path.as_posix() != name
-            ):
-                raise ValueError(f"Invalid rollout checkpoint path: {name}")
-            dest = Path(staging, path)
+            dest = Path(staging, name)
             dest.parent.mkdir(parents=True, exist_ok=True)
             fs.get_file(posixpath.join(root, generation, name), str(dest))
             if _sha256(dest) != expected:

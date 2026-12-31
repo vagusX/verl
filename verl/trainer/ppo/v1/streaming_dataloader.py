@@ -49,7 +49,11 @@ from transfer_queue import KVBatchMeta
 from verl.trainer.ppo.utils import create_rl_dataset, create_rl_sampler
 from verl.trainer.ppo.v1 import tq_schema
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ
-from verl.trainer.ppo.v1.rollout_checkpoint import rollout_checkpoint_folder, save_rollout_checkpoint
+from verl.trainer.ppo.v1.rollout_checkpoint import (
+    resolve_rollout_checkpoint_dir,
+    rollout_checkpoint_folder,
+    save_rollout_checkpoint,
+)
 from verl.trainer.utils.skip import SkipManager
 from verl.utils.dataset.dataloader import (
     DataLoaderExhausted,
@@ -130,13 +134,15 @@ class StreamingDataloader:
         reward_loop_worker_handles=None,
         filter_groups_metric: str | None = None,
     ):
-        tq.init()
-        SkipManager.init(config)
         self.config = config
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.rollout_checkpoint_dir = config.trainer.v1.get("rollout_checkpoint_dir")
-        if self.rollout_checkpoint_dir is not None and self.trainer_mode == "sync":
-            raise ValueError("rollout_checkpoint_dir requires an async V1 trainer")
+        if self.rollout_checkpoint_dir is not None:
+            if self.trainer_mode == "sync":
+                raise ValueError("rollout_checkpoint_dir requires an async V1 trainer")
+            resolve_rollout_checkpoint_dir(self.rollout_checkpoint_dir)
+        tq.init()
+        SkipManager.init(config)
         self.global_steps = 0
         # Only sync sampling drains its outstanding prompts before advancing the step.
         if self.trainer_mode == "sync" and config.actor_rollout_ref.rollout.get("full_determinism", False):
@@ -176,6 +182,12 @@ class StreamingDataloader:
                 processor=processor,
                 collate_fn=collate_fn,
             )
+            if self.rollout_checkpoint_dir is not None and not callable(
+                getattr(self.train_dataloader, "state_dict", None)
+            ):
+                loader, self.train_dataloader = self.train_dataloader, None
+                close_dataloaders(loader)
+                raise ValueError("rollout_checkpoint_dir requires a checkpointable dataloader")
             if config.trainer.total_training_steps is None:
                 try:
                     num_batches = len(self.train_dataloader)

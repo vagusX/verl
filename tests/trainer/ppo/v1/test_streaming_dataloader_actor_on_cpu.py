@@ -807,9 +807,8 @@ def test_async_checkpoint_recovers_cursor_and_queue_together(monkeypatch, tmp_pa
         assert (queue / "controller_state.pkl").read_bytes() == b"controller"
         events.append((queue / "storage_units" / "shard.pkl").read_bytes())
 
-    # Simulate a fresh node holding only the model checkpoint for this step.
-    restored = tmp_path / "restored"
-    restored.mkdir()
+    # The dataloader node may not have a local model step directory yet.
+    restored = tmp_path / "restored" / "global_step_7"
     actor = _async_stub()
     actor.rollout_checkpoint_dir = directory
     actor.train_dataloader = SimpleNamespace(load_state_dict=events.append)
@@ -824,7 +823,7 @@ def test_async_checkpoint_recovers_cursor_and_queue_together(monkeypatch, tmp_pa
     assert not list(restored.iterdir())
 
 
-@pytest.mark.parametrize("fault", ["corrupt", "missing", "omitted_shard", "wrong_step", "path"])
+@pytest.mark.parametrize("fault", ["corrupt", "missing", "omitted_shard", "wrong_step", "path", "null"])
 def test_async_checkpoint_invalid_snapshot_does_not_restore_cursor(monkeypatch, tmp_path, fault):
     actor = _async_stub()
     actor.rollout_checkpoint_dir = str(tmp_path / "mounted")
@@ -840,6 +839,8 @@ def test_async_checkpoint_invalid_snapshot_does_not_restore_cursor(monkeypatch, 
         (root / manifest["generation"] / "transfer_queue/storage_units/shard.pkl").write_bytes(b"bad")
     elif fault == "missing":
         marker.unlink()
+    elif fault == "null":
+        marker.write_text("null")
     elif fault == "omitted_shard":
         del manifest["files"]["transfer_queue/storage_units/shard.pkl"]
         marker.write_text(json.dumps(manifest))
@@ -858,7 +859,43 @@ def test_async_checkpoint_invalid_snapshot_does_not_restore_cursor(monkeypatch, 
     assert not (tmp_path / "escape").exists()
 
 
-def test_async_checkpoint_rejects_metadata_only_storage(monkeypatch, tmp_path):
+@pytest.mark.parametrize("directory", ["", "  /mnt/shared", "memory://run ", "simplecache::memory://run"])
+def test_invalid_rollout_checkpoint_dir_fails_before_training(directory):
+    config = _sampler_config("separate_async")
+    config.trainer.v1.rollout_checkpoint_dir = directory
+    with pytest.raises(ValueError, match="rollout_checkpoint_dir"):
+        StreamingDataloader(config=config, tokenizer=None, processor=None)
+
+
+def test_rollout_checkpoint_requires_resumable_custom_loader(monkeypatch):
+    actor = _async_stub()
+    actor.trainer_mode = "separate_async"
+    actor.rollout_checkpoint_dir = "memory://run"
+    actor.config = OmegaConf.create({"data": {"custom_dataloader": {}}, "trainer": {"total_training_steps": 10}})
+    loader = object()
+    closed = []
+    monkeypatch.setattr(streaming_module, "resolve_custom_gen_batch_size", lambda *_: 1)
+    monkeypatch.setattr(streaming_module, "create_custom_dataloader", lambda *a, **kw: loader)
+    monkeypatch.setattr(streaming_module, "close_dataloaders", closed.append)
+    with pytest.raises(ValueError, match="checkpointable dataloader"):
+        actor._build_train_dataloader(None, None)
+    assert closed == [loader]
+
+
+@pytest.mark.parametrize("name", ["data.pt", "transfer_queue", "transfer_queue/controller_state.pkl"])
+def test_rollout_checkpoint_rejects_symlinks(tmp_path, name):
+    (tmp_path / "data.pt").write_bytes(b"cursor")
+    _save_queue_snapshot(tmp_path / "transfer_queue", {"global_steps": 7})
+    source = tmp_path / name
+    original = source.rename(tmp_path / "target")
+    source.symlink_to(original)
+    with pytest.raises(ValueError, match="self-contained"):
+        rollout_checkpoint.save_rollout_checkpoint(str(tmp_path / "mounted"), 7, str(tmp_path))
+    assert not (tmp_path / "mounted").exists()
+
+
+@pytest.mark.parametrize("storage_saved", [False, "false"])
+def test_async_checkpoint_rejects_metadata_only_storage(monkeypatch, tmp_path, storage_saved):
     actor = _async_stub()
     actor.rollout_checkpoint_dir = str(tmp_path / "mounted")
     actor.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 7})
@@ -867,7 +904,7 @@ def test_async_checkpoint_rejects_metadata_only_storage(monkeypatch, tmp_path):
         queue = Path(path)
         queue.mkdir()
         (queue / "controller_state.pkl").write_bytes(b"controller")
-        (queue / "metadata.json").write_text(json.dumps({"storage_saved": False, "user_metadata": metadata}))
+        (queue / "metadata.json").write_text(json.dumps({"storage_saved": storage_saved, "user_metadata": metadata}))
 
     monkeypatch.setattr(streaming_module.tq, "save_checkpoint", save_without_storage)
     with pytest.raises(ValueError, match="storage state"):
