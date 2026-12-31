@@ -938,11 +938,11 @@ class StreamingDataloaderAsync(StreamingDataloader):
             save_rollout_checkpoint(self.rollout_checkpoint_dir, global_steps, local_global_step_folder)
 
     def load_checkpoint(self, local_global_step_folder: str | None, global_steps: int) -> dict:
+        """Resume dispatch at global_steps, one step after the saved async checkpoint."""
         self._train_state_ready = False
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
         if local_global_step_folder is not None:
-            # PPOTrainer.fit passes the next dispatch step, one past the saved model and queue.
             saved_step = global_steps - 1
             with rollout_checkpoint_folder(self.rollout_checkpoint_dir, saved_step, local_global_step_folder) as folder:
                 self._load_dataloader_state(folder, require_file=True)

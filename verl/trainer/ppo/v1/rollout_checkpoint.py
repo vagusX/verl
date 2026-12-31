@@ -20,7 +20,7 @@ import os
 import posixpath
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
@@ -52,7 +52,7 @@ def _manifest_digest(manifest: dict) -> str:
     return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
 
-def _check_queue(folder: Path, step: int) -> None:
+def _check_queue(folder: Path, step: int, files: Collection[str]) -> None:
     # TransferQueue can finish a metadata-only save when the backend does not support checkpointing.
     queue = folder / "transfer_queue"
     metadata = json.loads((queue / "metadata.json").read_bytes())
@@ -62,6 +62,17 @@ def _check_queue(folder: Path, step: int) -> None:
         raise ValueError("TransferQueue checkpoint step mismatch")
     if metadata.get("storage_saved") is not True or not (queue / "controller_state.pkl").is_file():
         raise ValueError("Rollout checkpoint requires TransferQueue controller and storage state")
+
+    # SimpleStorage workers write shards on different nodes. A stale directory listing
+    # must not publish a generation whose manifest omits an indexed shard.
+    index = queue / "simple_storage/storage_unit_info.json"
+    if index.is_file():
+        if index.relative_to(folder).as_posix() not in files:
+            raise ValueError("Missing SimpleStorage index in rollout checkpoint")
+        for unit in json.loads(index.read_bytes()):
+            shard = f"su_{unit['position']}_{unit['storage_unit_id']}.pkl"
+            if f"transfer_queue/simple_storage/{shard}" not in files:
+                raise ValueError(f"Missing SimpleStorage shard in rollout checkpoint: {shard}")
 
 
 def _queue_files(folder: Path) -> Iterator[Path]:
@@ -86,12 +97,11 @@ def save_rollout_checkpoint(directory: str, step: int, local_folder: str) -> Non
     cursor, queue = folder / "data.pt", folder / "transfer_queue"
     if cursor.is_symlink() or not cursor.is_file() or queue.is_symlink() or not queue.is_dir():
         raise ValueError("Expected a self-contained rollout checkpoint")
-    paths = [cursor, *_queue_files(queue)]
-    _check_queue(folder, step)
+    paths = {path.relative_to(folder).as_posix(): path for path in (cursor, *_queue_files(queue))}
+    _check_queue(folder, step, paths)
     generation = uuid.uuid4().hex
     files = {}
-    for path in paths:
-        name = path.relative_to(folder).as_posix()
+    for name, path in paths.items():
         remote = posixpath.join(root, generation, name)
         fs.makedirs(posixpath.dirname(remote), exist_ok=True)
         # Use the backend's file transfer API so large shards can use multipart uploads.
@@ -147,5 +157,5 @@ def rollout_checkpoint_folder(directory: str | None, step: int, local_folder: st
             fs.get_file(posixpath.join(root, generation, name), str(dest))
             if _sha256(dest) != expected:
                 raise ValueError(f"Checksum mismatch for rollout checkpoint file: {name}")
-        _check_queue(Path(staging), step)
+        _check_queue(Path(staging), step, files)
         yield staging

@@ -239,10 +239,14 @@ trainer.v1.rollout_checkpoint_dir=oss://my-bucket/my-run/rollouts
 ```
 
 The default (`null`) keeps the existing local-only behavior. Install `fsspec` and the
-appropriate backend (e.g. `ossfs` with its endpoint and credentials configured on the
-dataloader actor). The dataloader must support checkpointing, and TransferQueue must
-save storage as well as metadata. Multi-node jobs still need a shared filesystem at
-the model checkpoint path for native TransferQueue saves and temporary restore files.
+backend on the dataloader actor. For OSS, install `ossfs` and configure its `endpoint`,
+`key` and `secret` through fsspec on that actor (for example, inject `FSSPEC_OSS` as
+a JSON object before starting the actor). Keep credentials out of the training config.
+
+The dataloader must support checkpointing, and TransferQueue must save storage as
+well as metadata. The actor needs write access to the model step directory, including
+`trainer.resume_from_path` on resume, to stage the snapshot. Multi-node jobs need a
+shared filesystem there so all TransferQueue workers can access the same files.
 
 Each checkpoint copies only `data.pt` and `transfer_queue/` into a unique generation.
 The actor publishes `global_step_<N>/rollout/manifest.json` last, before its save RPC

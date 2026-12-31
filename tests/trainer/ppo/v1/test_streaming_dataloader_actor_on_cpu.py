@@ -18,7 +18,6 @@ from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
-import fsspec
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -778,6 +777,8 @@ def _save_queue_snapshot(path, metadata):
 
 @pytest.mark.parametrize("remote", [False, True])
 def test_async_checkpoint_recovers_cursor_and_queue_together(monkeypatch, tmp_path, remote):
+    import fsspec
+
     actor = _async_stub()
     directory = f"memory://{tmp_path.name}/run" if remote else str(tmp_path / "mounted")
     actor.rollout_checkpoint_dir = directory
@@ -892,6 +893,28 @@ def test_rollout_checkpoint_rejects_symlinks(tmp_path, name):
     with pytest.raises(ValueError, match="self-contained"):
         rollout_checkpoint.save_rollout_checkpoint(str(tmp_path / "mounted"), 7, str(tmp_path))
     assert not (tmp_path / "mounted").exists()
+
+
+def test_rollout_checkpoint_rejects_incomplete_simple_storage_listing(tmp_path, monkeypatch):
+    # A remote worker wrote the shard, but its directory entry is still absent on the actor.
+    (tmp_path / "data.pt").write_bytes(b"cursor")
+    queue = tmp_path / "transfer_queue"
+    _save_queue_snapshot(queue, {"global_steps": 7})
+    storage = queue / "simple_storage"
+    storage.mkdir()
+    index = storage / "storage_unit_info.json"
+    index.write_text(json.dumps([{"position": 0, "storage_unit_id": "a"}]))
+    shard = storage / "su_0_a.pkl"
+    shard.write_bytes(b"trajectory")
+    directory = str(tmp_path / "mounted")
+    rollout_checkpoint.save_rollout_checkpoint(directory, 7, str(tmp_path))
+    marker = tmp_path / "mounted/global_step_7/rollout/manifest.json"
+    published = marker.read_bytes()
+    iterdir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda folder: (p for p in iterdir(folder) if p != shard))
+    with pytest.raises(ValueError, match="su_0_a.pkl"):
+        rollout_checkpoint.save_rollout_checkpoint(directory, 7, str(tmp_path))
+    assert marker.read_bytes() == published
 
 
 @pytest.mark.parametrize("storage_saved", [False, "false"])
