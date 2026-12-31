@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import asyncio
+import json
 from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +23,7 @@ import torch
 from omegaconf import OmegaConf
 
 import verl.trainer.ppo.v1.streaming_dataloader as streaming_module
+from verl.trainer.ppo.v1 import rollout_checkpoint
 from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, StreamingDataloaderAsync
 
 
@@ -762,6 +765,174 @@ def test_async_checkpoint_saves_dataloader_and_transfer_queue(monkeypatch, tmp_p
 
     assert torch.load(tmp_path / "data.pt", weights_only=False) == {"cursor": 7}
     assert tq_saves == [(str(tmp_path / "transfer_queue"), {"global_steps": 7})]
+
+
+def _save_queue_snapshot(path, metadata):
+    queue = Path(path)
+    (queue / "storage_units").mkdir(parents=True, exist_ok=True)
+    (queue / "metadata.json").write_text(json.dumps({"storage_saved": True, "user_metadata": metadata}))
+    (queue / "controller_state.pkl").write_bytes(b"controller")
+    (queue / "storage_units" / "shard.pkl").write_bytes(b"completed trajectory")
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_async_checkpoint_recovers_cursor_and_queue_together(monkeypatch, tmp_path, remote):
+    import fsspec
+
+    actor = _async_stub()
+    directory = f"memory://{tmp_path.name}/run" if remote else str(tmp_path / "mounted")
+    actor.rollout_checkpoint_dir = directory
+    monkeypatch.setattr(streaming_module.tq, "save_checkpoint", _save_queue_snapshot)
+    actor.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 42})
+    actor.save_checkpoint(str(tmp_path / "original"), global_steps=7)
+
+    # A failed same-step retry must not publish the new cursor with the previous queue.
+    actor.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 99})
+    with monkeypatch.context() as mp:
+        fs, _ = fsspec.core.url_to_fs(directory)
+        original_put = type(fs).put_file
+
+        def interrupt(self, source, target):
+            if Path(source).name == "shard.pkl":
+                raise OSError("interrupted")
+            return original_put(self, source, target)
+
+        mp.setattr(type(fs), "put_file", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            actor.save_checkpoint(str(tmp_path / "original"), global_steps=7)
+
+    events = []
+
+    def restore_queue(path):
+        queue = Path(path)
+        assert (queue / "controller_state.pkl").read_bytes() == b"controller"
+        events.append((queue / "storage_units" / "shard.pkl").read_bytes())
+
+    # The dataloader node may not have a local model step directory yet.
+    restored = tmp_path / "restored" / "global_step_7"
+    actor = _async_stub()
+    actor.rollout_checkpoint_dir = directory
+    actor.train_dataloader = SimpleNamespace(load_state_dict=events.append)
+    monkeypatch.setattr(streaming_module.tq, "load_checkpoint", restore_queue)
+    actor._reissue_inflight_prompts = lambda: events.append("reissue") or 1
+    actor._ensure_coordinator = lambda: None
+    actor._wakeup = SimpleNamespace(set=lambda: None)
+    # PPOTrainer.fit advances the dispatch step before calling load_checkpoint.
+    assert actor.load_checkpoint(str(restored), global_steps=8) == {"streaming_dataloader/reissued_groups": 1.0}
+    assert actor.global_steps == 8
+    assert events == [{"cursor": 42}, b"completed trajectory", "reissue"]
+    assert not list(restored.iterdir())
+
+
+@pytest.mark.parametrize("fault", ["corrupt", "missing", "omitted_shard", "wrong_step", "path", "null"])
+def test_async_checkpoint_invalid_snapshot_does_not_restore_cursor(monkeypatch, tmp_path, fault):
+    actor = _async_stub()
+    actor.rollout_checkpoint_dir = str(tmp_path / "mounted")
+    actor.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 7}, load_state_dict=lambda _: pytest.fail())
+    monkeypatch.setattr(streaming_module.tq, "save_checkpoint", _save_queue_snapshot)
+    monkeypatch.setattr(streaming_module.tq, "load_checkpoint", lambda _: pytest.fail())
+    actor.save_checkpoint(str(tmp_path), global_steps=7)
+
+    root = tmp_path / "mounted/global_step_7/rollout"
+    marker = root / "manifest.json"
+    manifest = json.loads(marker.read_bytes())
+    if fault == "corrupt":
+        (root / manifest["generation"] / "transfer_queue/storage_units/shard.pkl").write_bytes(b"bad")
+    elif fault == "missing":
+        marker.unlink()
+    elif fault == "null":
+        marker.write_text("null")
+    elif fault == "omitted_shard":
+        del manifest["files"]["transfer_queue/storage_units/shard.pkl"]
+        marker.write_text(json.dumps(manifest))
+    elif fault == "wrong_step":
+        manifest["step"] = 6
+    else:
+        manifest["files"]["transfer_queue/../../escape"] = ""
+    if fault in ("wrong_step", "path"):
+        # Exercise semantic checks even with a valid checksum.
+        del manifest["sha256"]
+        manifest["sha256"] = rollout_checkpoint._manifest_digest(manifest)
+        marker.write_text(json.dumps(manifest))
+    with pytest.raises((ValueError, FileNotFoundError)):
+        actor.load_checkpoint(str(tmp_path), global_steps=8)
+    assert not actor._train_state_ready
+    assert not (tmp_path / "escape").exists()
+
+
+@pytest.mark.parametrize("directory", ["", "  /mnt/shared", "memory://run ", "simplecache::memory://run"])
+def test_invalid_rollout_checkpoint_dir_fails_before_training(directory):
+    config = _sampler_config("separate_async")
+    config.trainer.v1.rollout_checkpoint_dir = directory
+    with pytest.raises(ValueError, match="rollout_checkpoint_dir"):
+        StreamingDataloader(config=config, tokenizer=None, processor=None)
+
+
+def test_rollout_checkpoint_requires_resumable_custom_loader(monkeypatch):
+    actor = _async_stub()
+    actor.trainer_mode = "separate_async"
+    actor.rollout_checkpoint_dir = "memory://run"
+    actor.config = OmegaConf.create({"data": {"custom_dataloader": {}}, "trainer": {"total_training_steps": 10}})
+    loader = object()
+    closed = []
+    monkeypatch.setattr(streaming_module, "resolve_custom_gen_batch_size", lambda *_: 1)
+    monkeypatch.setattr(streaming_module, "create_custom_dataloader", lambda *a, **kw: loader)
+    monkeypatch.setattr(streaming_module, "close_dataloaders", closed.append)
+    with pytest.raises(ValueError, match="checkpointable dataloader"):
+        actor._build_train_dataloader(None, None)
+    assert closed == [loader]
+
+
+@pytest.mark.parametrize("name", ["data.pt", "transfer_queue", "transfer_queue/controller_state.pkl"])
+def test_rollout_checkpoint_rejects_symlinks(tmp_path, name):
+    (tmp_path / "data.pt").write_bytes(b"cursor")
+    _save_queue_snapshot(tmp_path / "transfer_queue", {"global_steps": 7})
+    source = tmp_path / name
+    original = source.rename(tmp_path / "target")
+    source.symlink_to(original)
+    with pytest.raises(ValueError, match="self-contained"):
+        rollout_checkpoint.save_rollout_checkpoint(str(tmp_path / "mounted"), 7, str(tmp_path))
+    assert not (tmp_path / "mounted").exists()
+
+
+def test_rollout_checkpoint_rejects_incomplete_simple_storage_listing(tmp_path, monkeypatch):
+    # A remote worker wrote the shard, but its directory entry is still absent on the actor.
+    (tmp_path / "data.pt").write_bytes(b"cursor")
+    queue = tmp_path / "transfer_queue"
+    _save_queue_snapshot(queue, {"global_steps": 7})
+    storage = queue / "simple_storage"
+    storage.mkdir()
+    index = storage / "storage_unit_info.json"
+    index.write_text(json.dumps([{"position": 0, "storage_unit_id": "a"}]))
+    shard = storage / "su_0_a.pkl"
+    shard.write_bytes(b"trajectory")
+    directory = str(tmp_path / "mounted")
+    rollout_checkpoint.save_rollout_checkpoint(directory, 7, str(tmp_path))
+    marker = tmp_path / "mounted/global_step_7/rollout/manifest.json"
+    published = marker.read_bytes()
+    iterdir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda folder: (p for p in iterdir(folder) if p != shard))
+    with pytest.raises(ValueError, match="su_0_a.pkl"):
+        rollout_checkpoint.save_rollout_checkpoint(directory, 7, str(tmp_path))
+    assert marker.read_bytes() == published
+
+
+@pytest.mark.parametrize("storage_saved", [False, "false"])
+def test_async_checkpoint_rejects_metadata_only_storage(monkeypatch, tmp_path, storage_saved):
+    actor = _async_stub()
+    actor.rollout_checkpoint_dir = str(tmp_path / "mounted")
+    actor.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 7})
+
+    def save_without_storage(path, metadata):
+        queue = Path(path)
+        queue.mkdir()
+        (queue / "controller_state.pkl").write_bytes(b"controller")
+        (queue / "metadata.json").write_text(json.dumps({"storage_saved": storage_saved, "user_metadata": metadata}))
+
+    monkeypatch.setattr(streaming_module.tq, "save_checkpoint", save_without_storage)
+    with pytest.raises(ValueError, match="storage state"):
+        actor.save_checkpoint(str(tmp_path), global_steps=7)
+    assert not (tmp_path / "mounted").exists()
 
 
 def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path):
